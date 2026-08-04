@@ -12,7 +12,7 @@ import numpy as np
 import segmentation_models_pytorch as smp
 import torch
 from albumentations.pytorch import ToTensorV2
-from PIL import Image
+from PIL import Image, ImageDraw
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
 
@@ -24,6 +24,8 @@ EPOCHS = int(os.environ.get("EPOCHS", "20"))
 LR = float(os.environ.get("LR", "1e-4"))
 NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "2"))
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "training-output"))
+EXPECTED_SAMPLE_COUNT = int(os.environ.get("EXPECTED_SAMPLE_COUNT", "5635"))
+PREDICTION_EXAMPLES = int(os.environ.get("PREDICTION_EXAMPLES", "8"))
 DATASET_HANDLE = os.environ.get(
     "KAGGLE_DATASET_HANDLE", "anupaankarigari/ultrasound-nerve-segmentation"
 )
@@ -69,8 +71,10 @@ def find_training_pairs(root: Path) -> list[tuple[Path, Path]]:
         if not candidates:
             missing.append(image_id)
             continue
-        # Prefer a path whose parent is named train; otherwise use the first exact-stem match.
-        image_path = next((p for p in candidates if p.parent.name.lower() == "train"), candidates[0])
+        image_path = next(
+            (path for path in candidates if path.parent.name.lower() == "train"),
+            candidates[0],
+        )
         pairs.append((image_path, mask_path))
 
     if len(pairs) < 100:
@@ -107,22 +111,35 @@ class NerveDataset(Dataset):
             mask_tensor = torch.as_tensor(mask_tensor)
         if mask_tensor.ndim == 2:
             mask_tensor = mask_tensor.unsqueeze(0)
-        elif mask_tensor.ndim == 3 and mask_tensor.shape[-1] == 1 and mask_tensor.shape[0] != 1:
+        elif (
+            mask_tensor.ndim == 3
+            and mask_tensor.shape[-1] == 1
+            and mask_tensor.shape[0] != 1
+        ):
             mask_tensor = mask_tensor.permute(2, 0, 1)
         if mask_tensor.ndim != 3 or mask_tensor.shape[0] != 1:
             raise ValueError(f"Expected mask [1,H,W], got {tuple(mask_tensor.shape)}")
         return image_tensor, mask_tensor.float()
 
 
-def binary_masks(logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5):
+def binary_masks(
+    logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5
+):
     if logits.ndim == 3:
         logits = logits.unsqueeze(1)
     if targets.ndim == 3:
         targets = targets.unsqueeze(1)
-    elif targets.ndim == 4 and targets.shape[-1] == 1 and targets.shape[1] != 1:
+    elif (
+        targets.ndim == 4
+        and targets.shape[-1] == 1
+        and targets.shape[1] != 1
+    ):
         targets = targets.permute(0, 3, 1, 2)
     if logits.shape != targets.shape:
-        raise ValueError(f"Prediction and target shapes must match: {tuple(logits.shape)} vs {tuple(targets.shape)}")
+        raise ValueError(
+            "Prediction and target shapes must match: "
+            f"{tuple(logits.shape)} vs {tuple(targets.shape)}"
+        )
     return (torch.sigmoid(logits) >= threshold).float(), (targets >= 0.5).float()
 
 
@@ -135,9 +152,19 @@ def metric_sums(logits: torch.Tensor, targets: torch.Tensor):
     target_sum = targets.sum(dim=1)
     smooth = 1e-7
     dice = (2.0 * intersection + smooth) / (pred_sum + target_sum + smooth)
-    iou = (intersection + smooth) / (pred_sum + target_sum - intersection + smooth)
+    iou = (intersection + smooth) / (
+        pred_sum + target_sum - intersection + smooth
+    )
     accuracy = predictions.eq(targets).float().mean(dim=1)
     return accuracy.sum().item(), dice.sum().item(), iou.sum().item()
+
+
+def validate_metric_ranges(metrics: dict[str, float], label: str) -> None:
+    for name, value in metrics.items():
+        if not np.isfinite(value):
+            raise ValueError(f"{label} {name} is not finite: {value}")
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{label} {name} is outside [0,1]: {value}")
 
 
 def run_epoch(model, loader, criterion, device, optimizer=None):
@@ -154,6 +181,11 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
             if training:
                 optimizer.zero_grad(set_to_none=True)
             logits = model(images)
+            if logits.shape != masks.shape:
+                raise ValueError(
+                    "Model output and target shapes must match before loss: "
+                    f"{tuple(logits.shape)} vs {tuple(masks.shape)}"
+                )
             loss = criterion(logits, masks)
             if training:
                 loss.backward()
@@ -167,12 +199,127 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
             iou_sum += iou
             sample_count += batch_size
 
-    return {
+    metrics = {
         "loss": loss_sum / sample_count,
         "accuracy": accuracy_sum / sample_count,
         "dice": dice_sum / sample_count,
         "iou": iou_sum / sample_count,
     }
+    validate_metric_ranges(metrics, "epoch")
+    return metrics
+
+
+def tensor_to_grayscale(image_tensor: torch.Tensor) -> np.ndarray:
+    image = image_tensor.detach().cpu().squeeze().numpy()
+    image = np.clip((image * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+    if image.shape != IMG_SIZE:
+        raise ValueError(f"Expected image {IMG_SIZE}, got {image.shape}")
+    return image
+
+
+def add_labeled_panel(canvas: Image.Image, panel: Image.Image, x: int, label: str) -> None:
+    canvas.paste(panel, (x, 20))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((x + 4, 4), label, fill=(255, 255, 255))
+
+
+def save_prediction_examples(
+    model: torch.nn.Module,
+    dataset: NerveDataset,
+    device: torch.device,
+    output_dir: Path,
+    prefix: str,
+    max_examples: int,
+) -> list[dict]:
+    prediction_dir = output_dir / "validation_predictions"
+    prediction_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    examples: list[dict] = []
+
+    with torch.no_grad():
+        for dataset_index in range(len(dataset)):
+            image, target = dataset[dataset_index]
+            if target.sum().item() == 0:
+                continue
+
+            logits = model(image.unsqueeze(0).to(device))
+            prediction, binary_target = binary_masks(
+                logits, target.unsqueeze(0).to(device)
+            )
+            prediction = prediction[0, 0].cpu()
+            binary_target = binary_target[0, 0].cpu()
+
+            target_pixels = int(binary_target.sum().item())
+            predicted_pixels = int(prediction.sum().item())
+            intersection = int((prediction * binary_target).sum().item())
+            denominator = predicted_pixels + target_pixels
+            union = predicted_pixels + target_pixels - intersection
+            dice = (2.0 * intersection + 1e-7) / (denominator + 1e-7)
+            iou = (intersection + 1e-7) / (union + 1e-7)
+
+            ultrasound = tensor_to_grayscale(image)
+            target_array = (binary_target.numpy() * 255).astype(np.uint8)
+            prediction_array = (prediction.numpy() * 255).astype(np.uint8)
+
+            ultrasound_panel = Image.fromarray(ultrasound, mode="L").convert("RGB")
+            target_panel = Image.fromarray(target_array, mode="L").convert("RGB")
+            prediction_panel = Image.fromarray(
+                prediction_array, mode="L"
+            ).convert("RGB")
+            overlay = ultrasound_panel.copy()
+            overlay_array = np.array(overlay)
+            target_region = binary_target.numpy().astype(bool)
+            prediction_region = prediction.numpy().astype(bool)
+            overlay_array[target_region, 0] = 255
+            overlay_array[prediction_region, 1] = 255
+            overlay_panel = Image.fromarray(overlay_array, mode="RGB")
+
+            panel_width, panel_height = IMG_SIZE[1], IMG_SIZE[0]
+            canvas = Image.new(
+                "RGB", (panel_width * 4, panel_height + 20), color=(0, 0, 0)
+            )
+            add_labeled_panel(canvas, ultrasound_panel, 0, "Ultrasound")
+            add_labeled_panel(canvas, target_panel, panel_width, "Target")
+            add_labeled_panel(
+                canvas, prediction_panel, panel_width * 2, "Prediction"
+            )
+            add_labeled_panel(canvas, overlay_panel, panel_width * 3, "Overlay")
+
+            filename = f"{prefix}_prediction_{len(examples):02d}.png"
+            canvas.save(prediction_dir / filename)
+            image_path, mask_path = dataset.pairs[dataset_index]
+            examples.append(
+                {
+                    "file": f"validation_predictions/{filename}",
+                    "dataset_index": dataset_index,
+                    "image_name": image_path.name,
+                    "mask_name": mask_path.name,
+                    "input_shape": list(image.shape),
+                    "target_shape": list(target.shape),
+                    "prediction_shape": list(prediction.unsqueeze(0).shape),
+                    "target_pixels": target_pixels,
+                    "predicted_pixels": predicted_pixels,
+                    "intersection_pixels": intersection,
+                    "dice": dice,
+                    "iou": iou,
+                }
+            )
+            if len(examples) >= max_examples:
+                break
+
+    if len(examples) < max_examples:
+        raise RuntimeError(
+            f"Only found {len(examples)} non-empty validation masks; "
+            f"needed {max_examples}"
+        )
+    return examples
+
+
+def load_state_dict(path: Path, device: torch.device):
+    try:
+        return torch.load(path, map_location=device, weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location=device)
 
 
 def main() -> None:
@@ -184,32 +331,49 @@ def main() -> None:
 
     dataset_root = Path(kagglehub.dataset_download(DATASET_HANDLE))
     pairs = find_training_pairs(dataset_root)
-    train_pairs, val_pairs = train_test_split(pairs, test_size=0.2, random_state=SEED)
-    print(f"Samples: total={len(pairs)}, train={len(train_pairs)}, val={len(val_pairs)}", flush=True)
+    if len(pairs) != EXPECTED_SAMPLE_COUNT:
+        raise RuntimeError(
+            f"Expected {EXPECTED_SAMPLE_COUNT} pairs, found {len(pairs)}"
+        )
 
-    train_transform = A.Compose([
-        A.Resize(*IMG_SIZE),
-        A.HorizontalFlip(p=0.5),
-        A.VerticalFlip(p=0.5),
-        A.RandomRotate90(p=0.5),
-        A.Normalize(mean=(0.5,), std=(0.5,)),
-        ToTensorV2(),
-    ])
-    val_transform = A.Compose([
-        A.Resize(*IMG_SIZE),
-        A.Normalize(mean=(0.5,), std=(0.5,)),
-        ToTensorV2(),
-    ])
+    train_pairs, val_pairs = train_test_split(
+        pairs, test_size=0.2, random_state=SEED
+    )
+    print(
+        f"Samples: total={len(pairs)}, train={len(train_pairs)}, "
+        f"val={len(val_pairs)}",
+        flush=True,
+    )
 
+    train_transform = A.Compose(
+        [
+            A.Resize(*IMG_SIZE),
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.RandomRotate90(p=0.5),
+            A.Normalize(mean=(0.5,), std=(0.5,)),
+            ToTensorV2(),
+        ]
+    )
+    val_transform = A.Compose(
+        [
+            A.Resize(*IMG_SIZE),
+            A.Normalize(mean=(0.5,), std=(0.5,)),
+            ToTensorV2(),
+        ]
+    )
+
+    train_dataset = NerveDataset(train_pairs, train_transform)
+    val_dataset = NerveDataset(val_pairs, val_transform)
     train_loader = DataLoader(
-        NerveDataset(train_pairs, train_transform),
+        train_dataset,
         batch_size=BATCH_SIZE,
         shuffle=True,
         num_workers=NUM_WORKERS,
         pin_memory=torch.cuda.is_available(),
     )
     val_loader = DataLoader(
-        NerveDataset(val_pairs, val_transform),
+        val_dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
         num_workers=NUM_WORKERS,
@@ -232,7 +396,9 @@ def main() -> None:
 
     for epoch in range(1, EPOCHS + 1):
         epoch_started = time.time()
-        train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
+        train_metrics = run_epoch(
+            model, train_loader, criterion, device, optimizer
+        )
         val_metrics = run_epoch(model, val_loader, criterion, device)
         row = {
             "epoch": epoch,
@@ -246,7 +412,10 @@ def main() -> None:
         if val_metrics["dice"] > best_dice:
             best_dice = val_metrics["dice"]
             best_epoch = epoch
-            torch.save(model.state_dict(), OUTPUT_DIR / "best_unet_nerve_segmentation.pth")
+            torch.save(
+                model.state_dict(),
+                OUTPUT_DIR / "best_unet_nerve_segmentation.pth",
+            )
 
         partial = {
             "status": "running",
@@ -260,9 +429,51 @@ def main() -> None:
             "best_validation_dice": best_dice,
             "history": history,
         }
-        (OUTPUT_DIR / "results.json").write_text(json.dumps(partial, indent=2), encoding="utf-8")
+        (OUTPUT_DIR / "results.json").write_text(
+            json.dumps(partial, indent=2), encoding="utf-8"
+        )
 
-    torch.save(model.state_dict(), OUTPUT_DIR / "final_unet_nerve_segmentation.pth")
+    final_model_path = OUTPUT_DIR / "final_unet_nerve_segmentation.pth"
+    best_model_path = OUTPUT_DIR / "best_unet_nerve_segmentation.pth"
+    torch.save(model.state_dict(), final_model_path)
+
+    final_examples = save_prediction_examples(
+        model,
+        val_dataset,
+        device,
+        OUTPUT_DIR,
+        prefix="final",
+        max_examples=PREDICTION_EXAMPLES,
+    )
+    model.load_state_dict(load_state_dict(best_model_path, device))
+    best_examples = save_prediction_examples(
+        model,
+        val_dataset,
+        device,
+        OUTPUT_DIR,
+        prefix="best",
+        max_examples=PREDICTION_EXAMPLES,
+    )
+
+    final_train = history[-1]["train"]
+    final_validation = history[-1]["validation"]
+    all_metrics_in_unit_interval = all(
+        0.0 <= value <= 1.0
+        for row in history
+        for split in ("train", "validation")
+        for value in row[split].values()
+    )
+    if not all_metrics_in_unit_interval:
+        raise RuntimeError("At least one recorded metric is outside [0,1]")
+
+    prediction_manifest = {
+        "best": best_examples,
+        "final": final_examples,
+    }
+    (OUTPUT_DIR / "prediction_manifest.json").write_text(
+        json.dumps(prediction_manifest, indent=2), encoding="utf-8"
+    )
+
     results = {
         "status": "completed",
         "device": str(device),
@@ -273,14 +484,35 @@ def main() -> None:
         "epochs": EPOCHS,
         "batch_size": BATCH_SIZE,
         "learning_rate": LR,
+        "seed": SEED,
         "best_epoch": best_epoch,
         "best_validation_dice": best_dice,
         "final": history[-1],
+        "training_validation_gap": {
+            "dice": final_train["dice"] - final_validation["dice"],
+            "loss": final_validation["loss"] - final_train["loss"],
+        },
+        "all_metrics_in_unit_interval": all_metrics_in_unit_interval,
+        "prediction_examples": {
+            "best_count": len(best_examples),
+            "final_count": len(final_examples),
+            "manifest": "prediction_manifest.json",
+        },
+        "artifacts": {
+            "best_model": best_model_path.name,
+            "final_model": final_model_path.name,
+        },
         "total_seconds": round(time.time() - started, 2),
         "history": history,
-        "comparison_note": "The pre-fix accuracy values were mathematically invalid because of tensor broadcasting, so numerical improvement against them is not meaningful.",
+        "comparison_note": (
+            "The pre-fix accuracy values were mathematically invalid because "
+            "of tensor broadcasting, so numerical improvement against them is "
+            "not meaningful."
+        ),
     }
-    (OUTPUT_DIR / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    (OUTPUT_DIR / "results.json").write_text(
+        json.dumps(results, indent=2), encoding="utf-8"
+    )
     print(json.dumps(results["final"], indent=2), flush=True)
     shutil.make_archive("medical-training-output", "zip", OUTPUT_DIR)
 
