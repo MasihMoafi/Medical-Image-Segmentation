@@ -47,7 +47,7 @@ def extract_archives(root: Path) -> None:
             zf.extractall(destination)
 
 
-def find_training_directory(root: Path) -> Path:
+def find_training_pairs(root: Path) -> list[tuple[Path, Path]]:
     mask_files = list(root.rglob("*_mask.tif"))
     if not mask_files:
         extract_archives(root)
@@ -55,27 +55,50 @@ def find_training_directory(root: Path) -> Path:
     if not mask_files:
         raise FileNotFoundError(f"No *_mask.tif files found under {root}")
 
-    counts: dict[Path, int] = {}
-    for path in mask_files:
-        counts[path.parent] = counts.get(path.parent, 0) + 1
-    train_dir = max(counts, key=counts.get)
-    print(f"Using training directory: {train_dir} ({counts[train_dir]} masks)", flush=True)
-    return train_dir
+    image_candidates: dict[str, list[Path]] = {}
+    for path in root.rglob("*.tif"):
+        if path.name.endswith("_mask.tif"):
+            continue
+        image_candidates.setdefault(path.stem, []).append(path)
+
+    pairs: list[tuple[Path, Path]] = []
+    missing: list[str] = []
+    for mask_path in sorted(mask_files):
+        image_id = mask_path.stem.removesuffix("_mask")
+        candidates = image_candidates.get(image_id, [])
+        if not candidates:
+            missing.append(image_id)
+            continue
+        # Prefer a path whose parent is named train; otherwise use the first exact-stem match.
+        image_path = next((p for p in candidates if p.parent.name.lower() == "train"), candidates[0])
+        pairs.append((image_path, mask_path))
+
+    if len(pairs) < 100:
+        raise RuntimeError(
+            f"Only {len(pairs)} image/mask pairs found from {len(mask_files)} masks; "
+            f"missing examples: {missing[:10]}"
+        )
+
+    image_dirs = sorted({str(image.parent) for image, _ in pairs})
+    mask_dirs = sorted({str(mask.parent) for _, mask in pairs})
+    print(f"Images: {image_dirs}", flush=True)
+    print(f"Masks: {mask_dirs}", flush=True)
+    print(f"Matched image/mask pairs: {len(pairs)}", flush=True)
+    return pairs
 
 
 class NerveDataset(Dataset):
-    def __init__(self, train_dir: Path, image_ids: list[str], transform: A.Compose):
-        self.train_dir = train_dir
-        self.image_ids = image_ids
+    def __init__(self, pairs: list[tuple[Path, Path]], transform: A.Compose):
+        self.pairs = pairs
         self.transform = transform
 
     def __len__(self) -> int:
-        return len(self.image_ids)
+        return len(self.pairs)
 
     def __getitem__(self, index: int):
-        image_id = self.image_ids[index]
-        image = np.array(Image.open(self.train_dir / f"{image_id}.tif"))
-        mask = np.array(Image.open(self.train_dir / f"{image_id}_mask.tif"), dtype=np.float32) / 255.0
+        image_path, mask_path = self.pairs[index]
+        image = np.array(Image.open(image_path))
+        mask = np.array(Image.open(mask_path), dtype=np.float32) / 255.0
 
         augmented = self.transform(image=image, mask=mask)
         image_tensor = augmented["image"].float()
@@ -160,16 +183,9 @@ def main() -> None:
     print(f"Device: {device}; threads: {torch.get_num_threads()}", flush=True)
 
     dataset_root = Path(kagglehub.dataset_download(DATASET_HANDLE))
-    train_dir = find_training_directory(dataset_root)
-    image_ids = sorted(
-        p.stem for p in train_dir.glob("*.tif") if not p.name.endswith("_mask.tif")
-    )
-    valid_ids = [image_id for image_id in image_ids if (train_dir / f"{image_id}_mask.tif").exists()]
-    if len(valid_ids) < 100:
-        raise RuntimeError(f"Unexpectedly small training set: {len(valid_ids)}")
-
-    train_ids, val_ids = train_test_split(valid_ids, test_size=0.2, random_state=SEED)
-    print(f"Samples: total={len(valid_ids)}, train={len(train_ids)}, val={len(val_ids)}", flush=True)
+    pairs = find_training_pairs(dataset_root)
+    train_pairs, val_pairs = train_test_split(pairs, test_size=0.2, random_state=SEED)
+    print(f"Samples: total={len(pairs)}, train={len(train_pairs)}, val={len(val_pairs)}", flush=True)
 
     train_transform = A.Compose([
         A.Resize(*IMG_SIZE),
@@ -186,14 +202,14 @@ def main() -> None:
     ])
 
     train_loader = DataLoader(
-        NerveDataset(train_dir, train_ids, train_transform),
+        NerveDataset(train_pairs, train_transform),
         batch_size=BATCH_SIZE,
         shuffle=True,
         num_workers=NUM_WORKERS,
         pin_memory=torch.cuda.is_available(),
     )
     val_loader = DataLoader(
-        NerveDataset(train_dir, val_ids, val_transform),
+        NerveDataset(val_pairs, val_transform),
         batch_size=BATCH_SIZE,
         shuffle=False,
         num_workers=NUM_WORKERS,
@@ -236,9 +252,9 @@ def main() -> None:
             "status": "running",
             "device": str(device),
             "dataset_handle": DATASET_HANDLE,
-            "sample_count": len(valid_ids),
-            "train_count": len(train_ids),
-            "validation_count": len(val_ids),
+            "sample_count": len(pairs),
+            "train_count": len(train_pairs),
+            "validation_count": len(val_pairs),
             "epochs_requested": EPOCHS,
             "best_epoch": best_epoch,
             "best_validation_dice": best_dice,
@@ -251,9 +267,9 @@ def main() -> None:
         "status": "completed",
         "device": str(device),
         "dataset_handle": DATASET_HANDLE,
-        "sample_count": len(valid_ids),
-        "train_count": len(train_ids),
-        "validation_count": len(val_ids),
+        "sample_count": len(pairs),
+        "train_count": len(train_pairs),
+        "validation_count": len(val_pairs),
         "epochs": EPOCHS,
         "batch_size": BATCH_SIZE,
         "learning_rate": LR,
