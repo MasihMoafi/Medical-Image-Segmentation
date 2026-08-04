@@ -1,0 +1,273 @@
+import json
+import os
+import random
+import shutil
+import time
+import zipfile
+from pathlib import Path
+
+import albumentations as A
+import kagglehub
+import numpy as np
+import segmentation_models_pytorch as smp
+import torch
+from albumentations.pytorch import ToTensorV2
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
+
+
+SEED = 42
+IMG_SIZE = (128, 128)
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "16"))
+EPOCHS = int(os.environ.get("EPOCHS", "20"))
+LR = float(os.environ.get("LR", "1e-4"))
+NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "2"))
+OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "training-output"))
+DATASET_HANDLE = os.environ.get(
+    "KAGGLE_DATASET_HANDLE", "anupaankarigari/ultrasound-nerve-segmentation"
+)
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(False)
+
+
+def extract_archives(root: Path) -> None:
+    for archive in root.rglob("*.zip"):
+        destination = archive.with_suffix("")
+        if destination.exists() and any(destination.iterdir()):
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        print(f"Extracting {archive} -> {destination}", flush=True)
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(destination)
+
+
+def find_training_directory(root: Path) -> Path:
+    mask_files = list(root.rglob("*_mask.tif"))
+    if not mask_files:
+        extract_archives(root)
+        mask_files = list(root.rglob("*_mask.tif"))
+    if not mask_files:
+        raise FileNotFoundError(f"No *_mask.tif files found under {root}")
+
+    counts: dict[Path, int] = {}
+    for path in mask_files:
+        counts[path.parent] = counts.get(path.parent, 0) + 1
+    train_dir = max(counts, key=counts.get)
+    print(f"Using training directory: {train_dir} ({counts[train_dir]} masks)", flush=True)
+    return train_dir
+
+
+class NerveDataset(Dataset):
+    def __init__(self, train_dir: Path, image_ids: list[str], transform: A.Compose):
+        self.train_dir = train_dir
+        self.image_ids = image_ids
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.image_ids)
+
+    def __getitem__(self, index: int):
+        image_id = self.image_ids[index]
+        image = np.array(Image.open(self.train_dir / f"{image_id}.tif"))
+        mask = np.array(Image.open(self.train_dir / f"{image_id}_mask.tif"), dtype=np.float32) / 255.0
+
+        augmented = self.transform(image=image, mask=mask)
+        image_tensor = augmented["image"].float()
+        mask_tensor = augmented["mask"]
+        if not torch.is_tensor(mask_tensor):
+            mask_tensor = torch.as_tensor(mask_tensor)
+        if mask_tensor.ndim == 2:
+            mask_tensor = mask_tensor.unsqueeze(0)
+        elif mask_tensor.ndim == 3 and mask_tensor.shape[-1] == 1 and mask_tensor.shape[0] != 1:
+            mask_tensor = mask_tensor.permute(2, 0, 1)
+        if mask_tensor.ndim != 3 or mask_tensor.shape[0] != 1:
+            raise ValueError(f"Expected mask [1,H,W], got {tuple(mask_tensor.shape)}")
+        return image_tensor, mask_tensor.float()
+
+
+def binary_masks(logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5):
+    if logits.ndim == 3:
+        logits = logits.unsqueeze(1)
+    if targets.ndim == 3:
+        targets = targets.unsqueeze(1)
+    elif targets.ndim == 4 and targets.shape[-1] == 1 and targets.shape[1] != 1:
+        targets = targets.permute(0, 3, 1, 2)
+    if logits.shape != targets.shape:
+        raise ValueError(f"Prediction and target shapes must match: {tuple(logits.shape)} vs {tuple(targets.shape)}")
+    return (torch.sigmoid(logits) >= threshold).float(), (targets >= 0.5).float()
+
+
+def metric_sums(logits: torch.Tensor, targets: torch.Tensor):
+    predictions, targets = binary_masks(logits, targets)
+    predictions = predictions.flatten(1)
+    targets = targets.flatten(1)
+    intersection = (predictions * targets).sum(dim=1)
+    pred_sum = predictions.sum(dim=1)
+    target_sum = targets.sum(dim=1)
+    smooth = 1e-7
+    dice = (2.0 * intersection + smooth) / (pred_sum + target_sum + smooth)
+    iou = (intersection + smooth) / (pred_sum + target_sum - intersection + smooth)
+    accuracy = predictions.eq(targets).float().mean(dim=1)
+    return accuracy.sum().item(), dice.sum().item(), iou.sum().item()
+
+
+def run_epoch(model, loader, criterion, device, optimizer=None):
+    training = optimizer is not None
+    model.train(training)
+    loss_sum = accuracy_sum = dice_sum = iou_sum = 0.0
+    sample_count = 0
+
+    context = torch.enable_grad() if training else torch.no_grad()
+    with context:
+        for images, masks in loader:
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            logits = model(images)
+            loss = criterion(logits, masks)
+            if training:
+                loss.backward()
+                optimizer.step()
+
+            batch_size = images.size(0)
+            accuracy, dice, iou = metric_sums(logits.detach(), masks)
+            loss_sum += loss.item() * batch_size
+            accuracy_sum += accuracy
+            dice_sum += dice
+            iou_sum += iou
+            sample_count += batch_size
+
+    return {
+        "loss": loss_sum / sample_count,
+        "accuracy": accuracy_sum / sample_count,
+        "dice": dice_sum / sample_count,
+        "iou": iou_sum / sample_count,
+    }
+
+
+def main() -> None:
+    seed_everything(SEED)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}; threads: {torch.get_num_threads()}", flush=True)
+
+    dataset_root = Path(kagglehub.dataset_download(DATASET_HANDLE))
+    train_dir = find_training_directory(dataset_root)
+    image_ids = sorted(
+        p.stem for p in train_dir.glob("*.tif") if not p.name.endswith("_mask.tif")
+    )
+    valid_ids = [image_id for image_id in image_ids if (train_dir / f"{image_id}_mask.tif").exists()]
+    if len(valid_ids) < 100:
+        raise RuntimeError(f"Unexpectedly small training set: {len(valid_ids)}")
+
+    train_ids, val_ids = train_test_split(valid_ids, test_size=0.2, random_state=SEED)
+    print(f"Samples: total={len(valid_ids)}, train={len(train_ids)}, val={len(val_ids)}", flush=True)
+
+    train_transform = A.Compose([
+        A.Resize(*IMG_SIZE),
+        A.HorizontalFlip(p=0.5),
+        A.VerticalFlip(p=0.5),
+        A.RandomRotate90(p=0.5),
+        A.Normalize(mean=(0.5,), std=(0.5,)),
+        ToTensorV2(),
+    ])
+    val_transform = A.Compose([
+        A.Resize(*IMG_SIZE),
+        A.Normalize(mean=(0.5,), std=(0.5,)),
+        ToTensorV2(),
+    ])
+
+    train_loader = DataLoader(
+        NerveDataset(train_dir, train_ids, train_transform),
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=NUM_WORKERS,
+        pin_memory=torch.cuda.is_available(),
+    )
+    val_loader = DataLoader(
+        NerveDataset(train_dir, val_ids, val_transform),
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    model = smp.Unet(
+        encoder_name="resnet34",
+        encoder_weights="imagenet",
+        in_channels=1,
+        classes=1,
+    ).to(device)
+    criterion = smp.losses.DiceLoss(mode="binary")
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+
+    history = []
+    best_dice = -1.0
+    best_epoch = 0
+    started = time.time()
+
+    for epoch in range(1, EPOCHS + 1):
+        epoch_started = time.time()
+        train_metrics = run_epoch(model, train_loader, criterion, device, optimizer)
+        val_metrics = run_epoch(model, val_loader, criterion, device)
+        row = {
+            "epoch": epoch,
+            "train": train_metrics,
+            "validation": val_metrics,
+            "seconds": round(time.time() - epoch_started, 2),
+        }
+        history.append(row)
+        print(json.dumps(row), flush=True)
+
+        if val_metrics["dice"] > best_dice:
+            best_dice = val_metrics["dice"]
+            best_epoch = epoch
+            torch.save(model.state_dict(), OUTPUT_DIR / "best_unet_nerve_segmentation.pth")
+
+        partial = {
+            "status": "running",
+            "device": str(device),
+            "dataset_handle": DATASET_HANDLE,
+            "sample_count": len(valid_ids),
+            "train_count": len(train_ids),
+            "validation_count": len(val_ids),
+            "epochs_requested": EPOCHS,
+            "best_epoch": best_epoch,
+            "best_validation_dice": best_dice,
+            "history": history,
+        }
+        (OUTPUT_DIR / "results.json").write_text(json.dumps(partial, indent=2), encoding="utf-8")
+
+    torch.save(model.state_dict(), OUTPUT_DIR / "final_unet_nerve_segmentation.pth")
+    results = {
+        "status": "completed",
+        "device": str(device),
+        "dataset_handle": DATASET_HANDLE,
+        "sample_count": len(valid_ids),
+        "train_count": len(train_ids),
+        "validation_count": len(val_ids),
+        "epochs": EPOCHS,
+        "batch_size": BATCH_SIZE,
+        "learning_rate": LR,
+        "best_epoch": best_epoch,
+        "best_validation_dice": best_dice,
+        "final": history[-1],
+        "total_seconds": round(time.time() - started, 2),
+        "history": history,
+        "comparison_note": "The pre-fix accuracy values were mathematically invalid because of tensor broadcasting, so numerical improvement against them is not meaningful.",
+    }
+    (OUTPUT_DIR / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(json.dumps(results["final"], indent=2), flush=True)
+    shutil.make_archive("medical-training-output", "zip", OUTPUT_DIR)
+
+
+if __name__ == "__main__":
+    main()
