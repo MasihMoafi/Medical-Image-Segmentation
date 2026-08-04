@@ -1,0 +1,39 @@
+name: Verify medical segmentation metrics
+
+on:
+  pull_request:
+    paths:
+      - "u-net.ipynb"
+      - "tests/**"
+      - ".github/workflows/verify-medical-metrics.yml"
+  push:
+    branches: [main]
+    paths:
+      - "u-net.ipynb"
+      - "tests/**"
+      - ".github/workflows/verify-medical-metrics.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-metrics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Run segmentation metric regression tests
+        run: python -m pytest -q tests/test_notebook_metrics.py
