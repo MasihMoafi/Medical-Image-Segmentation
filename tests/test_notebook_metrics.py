@@ -16,26 +16,35 @@ METRIC_FUNCTIONS = {
 
 def load_notebook_metrics():
     notebook = json.loads(Path("u-net.ipynb").read_text(encoding="utf-8"))
-    source = "\n\n".join(
-        "".join(cell.get("source", []))
-        if isinstance(cell.get("source", []), list)
-        else cell.get("source", "")
-        for cell in notebook["cells"]
-        if cell.get("cell_type") == "code"
-    )
-    tree = ast.parse(source)
-    functions = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in METRIC_FUNCTIONS
-    ]
-    found = {node.name for node in functions}
-    assert found == METRIC_FUNCTIONS, f"Missing metric functions: {METRIC_FUNCTIONS - found}"
 
-    module = ast.Module(body=functions, type_ignores=[])
-    namespace = {"torch": torch}
-    exec(compile(module, "u-net.ipynb", "exec"), namespace)
-    return namespace
+    for index, cell in enumerate(notebook["cells"]):
+        if cell.get("cell_type") != "code":
+            continue
+
+        raw_source = cell.get("source", "")
+        source = "".join(raw_source) if isinstance(raw_source, list) else raw_source
+
+        # Notebook shell commands such as `!pip install ...` are not Python.
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        functions = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in METRIC_FUNCTIONS
+        ]
+        found = {node.name for node in functions}
+        if found != METRIC_FUNCTIONS:
+            continue
+
+        module = ast.Module(body=functions, type_ignores=[])
+        namespace = {"torch": torch}
+        exec(compile(module, f"u-net.ipynb:cell-{index}", "exec"), namespace)
+        return namespace
+
+    raise AssertionError(f"No notebook cell defines all metric functions: {sorted(METRIC_FUNCTIONS)}")
 
 
 @pytest.fixture(scope="module")
